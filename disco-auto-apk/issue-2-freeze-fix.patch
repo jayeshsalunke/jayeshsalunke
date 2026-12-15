@@ -1,0 +1,240 @@
+diff --git a/bridge-app/app/build.gradle.kts b/bridge-app/app/build.gradle.kts
+index a7476fe..765fab4 100644
+--- a/bridge-app/app/build.gradle.kts
++++ b/bridge-app/app/build.gradle.kts
+@@ -13,8 +13,8 @@ android {
+         // 31 = Android 12.
+         minSdk = 31
+         targetSdk = 36
+-        versionCode = 6
+-        versionName = "0.6.0"
++        versionCode = 7
++        versionName = "0.6.1"
+     }
+ 
+     // Release signing. The key and its passwords live outside the repository: keystore.properties
+diff --git a/bridge-app/app/src/main/java/app/spinbridge/aa/AndroidAutoSource.kt b/bridge-app/app/src/main/java/app/spinbridge/aa/AndroidAutoSource.kt
+index f01e50b..e3172fd 100644
+--- a/bridge-app/app/src/main/java/app/spinbridge/aa/AndroidAutoSource.kt
++++ b/bridge-app/app/src/main/java/app/spinbridge/aa/AndroidAutoSource.kt
+@@ -47,6 +47,15 @@ class AndroidAutoSource(
+     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+     private val touchEvents = AtomicInteger()
+ 
++    /**
++     * Taps on Android Auto's picture since the last new frame, and when the first of them came
++     * (elapsedRealtime, 0 for none). Taps that change nothing on the screen for several seconds
++     * mean the picture has stopped coming: see [checkFrozenPicture].
++     */
++    private val unansweredTaps = AtomicInteger()
++    @Volatile private var firstUnansweredTapAt = 0L
++    private var lastFreshPictureRequestAt = 0L
++
+     /** True while the logo card, not Android Auto's own picture, is on the car. */
+     @Volatile private var cardUp = false
+     @Volatile private var cardSetAt = 0L
+@@ -168,6 +177,10 @@ class AndroidAutoSource(
+                 MySpinServer.TOUCH_UP, MySpinServer.TOUCH_CANCELLED -> AaInput.ACTION_UP
+                 else -> continue
+             }
++            if (touch.action == MySpinServer.TOUCH_DOWN) {
++                if (firstUnansweredTapAt == 0L) firstUnansweredTapAt = SystemClock.elapsedRealtime()
++                unansweredTaps.incrementAndGet()
++            }
+             // The car reports screen pixels; Android Auto wants its own UI surface.
+             val x = (touch.x.toLong() * surface.width / car.width).toInt().coerceIn(0, surface.width - 1)
+             val y = (touch.y.toLong() * surface.height / car.height).toInt().coerceIn(0, surface.height - 1)
+@@ -269,6 +282,7 @@ class AndroidAutoSource(
+                     bridge.refresh()
+                 }
+                 hadCard = up
++                checkFrozenPicture(bridge, up)
+                 ticks++
+                 if (ticks % (PERFORMANCE_EVERY_S * TICKS_PER_SECOND) == 0) {
+                     val performance = bridge.takePerformance()
+@@ -295,6 +309,37 @@ class AndroidAutoSource(
+         }
+     }
+ 
++    /**
++     * The driver keeps tapping and nothing on the car's screen changes: Android Auto's picture
++     * has stopped coming (issue #2: "stuck and unresponsive" until a replug). Ask Android Auto
++     * for its whole screen again, which also restarts a video stream that has stalled, instead
++     * of leaving the driver to pull the cable. Background loop only.
++     */
++    private fun checkFrozenPicture(bridge: DecodedFrameBridge, cardShowing: Boolean) {
++        val first = firstUnansweredTapAt
++        if (first == 0L) return
++        if (cardShowing || bridge.lastDecodedAt >= first) {
++            // A new picture came after the taps (or the card is up, and taps go nowhere): all well.
++            forgetTaps()
++            return
++        }
++        val now = SystemClock.elapsedRealtime()
++        if (unansweredTaps.get() < FROZEN_AFTER_TAPS || now - first < FROZEN_AFTER_MS) return
++        forgetTaps()
++        if (now - lastFreshPictureRequestAt < FRESH_PICTURE_INTERVAL_MS) return
++        if (receiver?.requestFreshPicture() == true) {
++            lastFreshPictureRequestAt = now
++            BridgeLog.log(
++                "[AA] no new picture for ${(now - first) / 1000} s of taps; asking Android Auto to send its screen again"
++            )
++        }
++    }
++
++    private fun forgetTaps() {
++        firstUnansweredTapAt = 0L
++        unansweredTaps.set(0)
++    }
++
+     override fun stop() = synchronized(lifecycle) {
+         if (stopped) return
+         stopped = true
+@@ -360,6 +405,13 @@ class AndroidAutoSource(
+         private const val NOT_ANSWERING_AFTER_MS = 12_000L
+         private const val NO_PICTURE_AFTER_MS = 10_000L
+ 
++        /** Taps, and how long they have gone unanswered, before the picture counts as stuck. */
++        private const val FROZEN_AFTER_TAPS = 3
++        private const val FROZEN_AFTER_MS = 3_000L
++
++        /** At most one request for a fresh picture this often. */
++        private const val FRESH_PICTURE_INTERVAL_MS = 10_000L
++
+ 
+         // mySPIN hard-key codes and actions (ClientCustomData kind 5), from Bosch's IVI API header.
+         private const val KEY_ACTION_RELEASE = 2
+diff --git a/bridge-app/app/src/main/java/app/spinbridge/aa/DecodedFrameBridge.kt b/bridge-app/app/src/main/java/app/spinbridge/aa/DecodedFrameBridge.kt
+index 0fba194..ed33722 100644
+--- a/bridge-app/app/src/main/java/app/spinbridge/aa/DecodedFrameBridge.kt
++++ b/bridge-app/app/src/main/java/app/spinbridge/aa/DecodedFrameBridge.kt
+@@ -58,6 +58,10 @@ class DecodedFrameBridge(
+     @Volatile var framesDelivered = 0
+         private set
+ 
++    /** When the decoder last handed over a picture (elapsedRealtime), 0 before the first. */
++    @Volatile var lastDecodedAt = 0L
++        private set
++
+     private val thread = HandlerThread("frames-$label").apply { start() }
+     private val handler = Handler(thread.looper)
+     private val reader: ImageReader =
+@@ -97,6 +101,7 @@ class DecodedFrameBridge(
+ 
+     private fun onImage(source: ImageReader) {
+         if (closed) return
++        lastDecodedAt = SystemClock.elapsedRealtime()
+         synchronized(performanceLock) { decodedCount++ }
+         val image = try {
+             source.acquireLatestImage()
+diff --git a/bridge-app/app/src/main/java/io/motohub/android/aa/AaReceiver.kt b/bridge-app/app/src/main/java/io/motohub/android/aa/AaReceiver.kt
+index 4caf640..23dec41 100644
+--- a/bridge-app/app/src/main/java/io/motohub/android/aa/AaReceiver.kt
++++ b/bridge-app/app/src/main/java/io/motohub/android/aa/AaReceiver.kt
+@@ -574,6 +574,17 @@ class AaReceiver(
+         activeTransport.sendNightMode(isNight)
+         return true
+     }
++
++    /**
++     * Disco Auto: asks Android Auto to send its whole screen again. False when there is no
++     * session to ask.
++     */
++    fun requestFreshPicture(): Boolean {
++        val activeTransport = transport ?: return false
++        if (!sessionLive) return false
++        activeTransport.requestFreshPicture()
++        return true
++    }
+ }
+ 
+ /** ENONET / unreachable from a socket that never leaves the phone: the pin, not the port. */
+diff --git a/bridge-app/app/src/main/java/io/motohub/android/aa/AapMessageHandlerType.kt b/bridge-app/app/src/main/java/io/motohub/android/aa/AapMessageHandlerType.kt
+index 2a59a57..fd4ea6f 100644
+--- a/bridge-app/app/src/main/java/io/motohub/android/aa/AapMessageHandlerType.kt
++++ b/bridge-app/app/src/main/java/io/motohub/android/aa/AapMessageHandlerType.kt
+@@ -17,8 +17,23 @@ internal class AapMessageHandlerType(
+ 
+         // 1. Video stream first (highest priority for smooth display).
+         if (message.channel == Channel.ID_VID) {
+-            if (aapVideo.process(message)) {
+-                if (msgType == 0 || msgType == 1) transport.sendMediaAck(message.channel)
++            val flags = message.flags.toInt()
++            // Disco Auto: continuation fragments (8 middle, 10 last) carry raw H.264 where a
++            // header would be, so their "type" is two arbitrary picture bytes. They belong to the
++            // frame whose first fragment was already acknowledged: never ack them again, and never
++            // hand them to the control handlers below.
++            if (flags == FLAG_MIDDLE || flags == FLAG_LAST) {
++                aapVideo.process(message)
++                return
++            }
++            if ((flags == FLAG_FIRST || flags == FLAG_SINGLE) && (msgType == 0 || msgType == 1)) {
++                // Disco Auto: acknowledge every frame, also one that had to be dropped. Android
++                // Auto stops sending video once maxUnacked (12) frames go unanswered, and before
++                // this a dropped frame was never answered: after a dozen of them over a drive the
++                // car's picture froze for good while touches still went through, and only a replug
++                // brought it back (issue #2). A dropped frame asks for a keyframe in AapVideo.
++                aapVideo.process(message)
++                transport.sendMediaAck(message.channel)
+                 return
+             }
+         }
+@@ -46,4 +61,12 @@ internal class AapMessageHandlerType(
+             AaLog.e("Unknown msg_type: %d, flags: %d, channel: %d", msgType, message.flags, message.channel)
+         }
+     }
++
++    private companion object {
++        // AAP fragment flags as they arrive on the video channel (see AapVideo).
++        const val FLAG_MIDDLE = 8
++        const val FLAG_FIRST = 9
++        const val FLAG_LAST = 10
++        const val FLAG_SINGLE = 11
++    }
+ }
+diff --git a/bridge-app/app/src/main/java/io/motohub/android/aa/AapTransport.kt b/bridge-app/app/src/main/java/io/motohub/android/aa/AapTransport.kt
+index 7b3f971..031323a 100644
+--- a/bridge-app/app/src/main/java/io/motohub/android/aa/AapTransport.kt
++++ b/bridge-app/app/src/main/java/io/motohub/android/aa/AapTransport.kt
+@@ -64,6 +64,9 @@ class AapTransport(
+     val isAlive: Boolean
+         get() = pollThread?.isAlive ?: false
+ 
++    /** Disco Auto: asks Android Auto to send its whole screen again (a keyframe), as recovery does. */
++    internal fun requestFreshPicture() = triggerFocusCycleRecovery()
++
+     private fun triggerFocusCycleRecovery() {
+         AaLog.w("AapTransport: Requesting recovery keyframe via focus cycle.")
+         send(VideoFocusEvent(gain = false, unsolicited = false))
+diff --git a/bridge-app/app/src/main/java/io/motohub/android/aa/AapVideo.kt b/bridge-app/app/src/main/java/io/motohub/android/aa/AapVideo.kt
+index eb53b1c..00e596b 100644
+--- a/bridge-app/app/src/main/java/io/motohub/android/aa/AapVideo.kt
++++ b/bridge-app/app/src/main/java/io/motohub/android/aa/AapVideo.kt
+@@ -58,6 +58,9 @@ internal class AapVideo(
+                     return true
+                 }
+                 AaLog.w("AapVideo: Dropped Flag 11 packet. len=$len")
++                // Disco Auto: the frames after this one build on it; without a keyframe the
++                // picture stays broken until Android Auto happens to send one.
++                markCorruptAndRequestRecovery()
+             }
+             9 -> { // First fragment
+                 isFrameCorrupt = false
+diff --git a/bridge-app/app/src/main/java/io/motohub/android/aa/VideoDecoder.kt b/bridge-app/app/src/main/java/io/motohub/android/aa/VideoDecoder.kt
+index d0d40db..683dd18 100644
+--- a/bridge-app/app/src/main/java/io/motohub/android/aa/VideoDecoder.kt
++++ b/bridge-app/app/src/main/java/io/motohub/android/aa/VideoDecoder.kt
+@@ -347,7 +347,12 @@ class VideoDecoder {
+                 attempts++
+             }
+             if (inputIndex < 0) {
+-                AaLog.e("Input buffer feed failed (full)")
++                // Disco Auto: the rest of this frame is lost, and every frame after it builds on
++                // it, so carrying on leaves a broken or frozen picture until Android Auto happens
++                // to send a keyframe (on a still screen: never). A decoder that has taken no input
++                // for 300 ms is not draining; restart it, which also asks for a keyframe.
++                AaLog.e("Input buffer feed failed (full); restarting the decoder")
++                scheduleRestart("input_full")
+                 return false
+             }
+ 
