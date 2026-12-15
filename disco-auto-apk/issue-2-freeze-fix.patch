@@ -1,5 +1,5 @@
 diff --git a/bridge-app/app/build.gradle.kts b/bridge-app/app/build.gradle.kts
-index a7476fe..765fab4 100644
+index a7476fe..5cfa44d 100644
 --- a/bridge-app/app/build.gradle.kts
 +++ b/bridge-app/app/build.gradle.kts
 @@ -13,8 +13,8 @@ android {
@@ -8,8 +8,8 @@ index a7476fe..765fab4 100644
          targetSdk = 36
 -        versionCode = 6
 -        versionName = "0.6.0"
-+        versionCode = 7
-+        versionName = "0.6.1"
++        versionCode = 8
++        versionName = "0.6.2"
      }
  
      // Release signing. The key and its passwords live outside the repository: keystore.properties
@@ -127,6 +127,90 @@ index 0fba194..ed33722 100644
          synchronized(performanceLock) { decodedCount++ }
          val image = try {
              source.acquireLatestImage()
+diff --git a/bridge-app/app/src/main/java/app/spinbridge/ui/MainActivity.kt b/bridge-app/app/src/main/java/app/spinbridge/ui/MainActivity.kt
+index 793b9cd..6ba84a9 100644
+--- a/bridge-app/app/src/main/java/app/spinbridge/ui/MainActivity.kt
++++ b/bridge-app/app/src/main/java/app/spinbridge/ui/MainActivity.kt
+@@ -87,15 +87,55 @@ class MainActivity : Activity() {
+         }
+     }
+ 
++    /**
++     * Disco Auto 0.6.2: what Android's USB stack says each time it changes, for the log. When the
++     * car says "Device not supported" and Disco Auto never hears of it, this is what shows whether
++     * the phone ever switched into accessory mode for the car, and in which USB mode it sat.
++     */
++    private var lastUsbState: String? = null
++    private val usbStateReceiver = object : BroadcastReceiver() {
++        override fun onReceive(context: Context, intent: Intent) {
++            if (intent.action != ACTION_USB_STATE) return
++            val extras = intent.extras ?: return
++            val flags = extras.keySet().sorted()
++                .filter { extras.get(it) is Boolean }
++                .joinToString(" ") { key -> "$key=${extras.getBoolean(key)}" }
++            if (flags != lastUsbState) {
++                lastUsbState = flags
++                BridgeLog.log("USB state: $flags")
++                logAccessories()
++            }
++        }
++    }
++
++    private var lastAccessories: String? = null
++
++    /** Logs what the car offers over USB, when that changes. Any thread. */
++    private fun logAccessories() {
++        val offered = runCatching {
++            getSystemService(UsbManager::class.java).accessoryList?.joinToString("; ") { BridgeService.describe(it) }
++                ?: "none"
++        }.getOrElse { "unreadable (${it.javaClass.simpleName})" }
++        synchronized(this) {
++            if (offered == lastAccessories) return
++            lastAccessories = offered
++        }
++        BridgeLog.log("USB accessories offered: $offered")
++    }
++
+     override fun onCreate(savedInstanceState: Bundle?) {
+         super.onCreate(savedInstanceState)
+         BridgeLog.attach(applicationContext)
+         setContentView(buildContent())
+         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+             registerReceiver(permissionReceiver, IntentFilter(ACTION_USB_PERMISSION), Context.RECEIVER_NOT_EXPORTED)
++            // A protected broadcast: only the system can send it.
++            registerReceiver(usbStateReceiver, IntentFilter(ACTION_USB_STATE), Context.RECEIVER_EXPORTED)
+         } else {
+             @Suppress("UnspecifiedRegisterReceiverFlag")
+             registerReceiver(permissionReceiver, IntentFilter(ACTION_USB_PERMISSION))
++            @Suppress("UnspecifiedRegisterReceiverFlag")
++            registerReceiver(usbStateReceiver, IntentFilter(ACTION_USB_STATE))
+         }
+         requestMissingPermissions()
+         handleExtras(intent)
+@@ -114,6 +154,7 @@ class MainActivity : Activity() {
+         // Off the main thread: it is a (local, harmless) socket call.
+         looker = Executors.newSingleThreadScheduledExecutor().apply {
+             scheduleWithFixedDelay({
++                logAccessories()
+                 val seen = HeadUnitServer.look()
+                 if (seen != server) {
+                     server = seen
+@@ -133,6 +174,7 @@ class MainActivity : Activity() {
+ 
+     override fun onDestroy() {
+         runCatching { unregisterReceiver(permissionReceiver) }
++        runCatching { unregisterReceiver(usbStateReceiver) }
+         super.onDestroy()
+     }
+ 
+@@ -419,6 +461,7 @@ class MainActivity : Activity() {
+         const val EXTRA_DIAGNOSTICS = "diagnostics"
+         const val EXTRA_DEMO = "demo"
+         private const val ACTION_USB_PERMISSION = "app.spinbridge.action.USB_PERMISSION_MAIN"
++        private const val ACTION_USB_STATE = "android.hardware.usb.action.USB_STATE"
+ 
+         private const val SERVER_STEPS =
+             "Tap the button below. In Android Auto's settings, tap the three dots at the top right and choose " +
 diff --git a/bridge-app/app/src/main/java/io/motohub/android/aa/AaReceiver.kt b/bridge-app/app/src/main/java/io/motohub/android/aa/AaReceiver.kt
 index 4caf640..23dec41 100644
 --- a/bridge-app/app/src/main/java/io/motohub/android/aa/AaReceiver.kt
