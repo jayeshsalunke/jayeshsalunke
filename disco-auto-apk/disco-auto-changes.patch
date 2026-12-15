@@ -1,0 +1,789 @@
+diff --git a/bridge-app/app/build.gradle.kts b/bridge-app/app/build.gradle.kts
+index a7476fe..2e9f0d4 100644
+--- a/bridge-app/app/build.gradle.kts
++++ b/bridge-app/app/build.gradle.kts
+@@ -13,8 +13,8 @@ android {
+         // 31 = Android 12.
+         minSdk = 31
+         targetSdk = 36
+-        versionCode = 6
+-        versionName = "0.6.0"
++        versionCode = 9
++        versionName = "0.6.3"
+     }
+ 
+     // Release signing. The key and its passwords live outside the repository: keystore.properties
+diff --git a/bridge-app/app/src/main/java/app/spinbridge/FrameEncoder.kt b/bridge-app/app/src/main/java/app/spinbridge/FrameEncoder.kt
+index 48199e4..e1f45f1 100644
+--- a/bridge-app/app/src/main/java/app/spinbridge/FrameEncoder.kt
++++ b/bridge-app/app/src/main/java/app/spinbridge/FrameEncoder.kt
+@@ -15,6 +15,13 @@ class FrameEncoder(var jpegQuality: Int = 75) {
+     private val jpegBuffer = ByteArrayOutputStream(96 * 1024)
+     private var pixels = IntArray(0)
+ 
++    // Reused frame after frame: a new Deflater (native memory) and fresh buffers for every
++    // frame were a steady cost and steady garbage on a slow phone.
++    private val deflater = Deflater(Deflater.BEST_SPEED)
++    private val deflated = ByteArrayOutputStream(128 * 1024)
++    private val chunk = ByteArray(32 * 1024)
++    private var scratch: Bitmap? = null
++
+     /** The encoded frame and the compression id to announce with it. */
+     fun encode(frame: Bitmap, client: MySpinServer.Client): Pair<ByteArray, Int> =
+         when (val compression = client.frameCompression) {
+@@ -23,6 +30,27 @@ class FrameEncoder(var jpegQuality: Int = 75) {
+             else -> raw(frame, client) to MySpinServer.COMPRESSION_NONE
+         }
+ 
++    /**
++     * The same for a picture given as ARGB pixels ([argb], [width] x [height], row by row), as
++     * [app.spinbridge.aa.FrameScaler] makes them: raw and zlib frames are packed from them
++     * directly, with no bitmap in between.
++     */
++    fun encode(argb: IntArray, width: Int, height: Int, client: MySpinServer.Client): Pair<ByteArray, Int> {
++        val count = width * height
++        val exact = if (argb.size == count) argb else argb.copyOf(count)
++        return when (val compression = client.frameCompression) {
++            MySpinServer.COMPRESSION_JPEG -> {
++                val bitmap = scratch?.takeIf { it.width == width && it.height == height }
++                    ?: Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { scratch?.recycle(); scratch = it }
++                bitmap.setPixels(exact, 0, width, 0, 0, width, height)
++                jpeg(bitmap) to compression
++            }
++            MySpinServer.COMPRESSION_ZLIB ->
++                deflate(PixelPacker.pack(exact, client.pixelFormat, client.endianness)) to compression
++            else -> PixelPacker.pack(exact, client.pixelFormat, client.endianness) to MySpinServer.COMPRESSION_NONE
++        }
++    }
++
+     fun jpeg(frame: Bitmap): ByteArray {
+         jpegBuffer.reset()
+         frame.compress(Bitmap.CompressFormat.JPEG, jpegQuality, jpegBuffer)
+@@ -37,18 +65,13 @@ class FrameEncoder(var jpegQuality: Int = 75) {
+     }
+ 
+     private fun deflate(raw: ByteArray): ByteArray {
+-        val deflater = Deflater(Deflater.BEST_SPEED)
+-        try {
+-            deflater.setInput(raw)
+-            deflater.finish()
+-            val out = ByteArrayOutputStream(raw.size / 4 + 64)
+-            val chunk = ByteArray(32 * 1024)
+-            while (!deflater.finished()) {
+-                out.write(chunk, 0, deflater.deflate(chunk))
+-            }
+-            return out.toByteArray()
+-        } finally {
+-            deflater.end()
++        deflater.reset()
++        deflater.setInput(raw)
++        deflater.finish()
++        deflated.reset()
++        while (!deflater.finished()) {
++            deflated.write(chunk, 0, deflater.deflate(chunk))
+         }
++        return deflated.toByteArray()
+     }
+ }
+diff --git a/bridge-app/app/src/main/java/app/spinbridge/aa/AndroidAutoSource.kt b/bridge-app/app/src/main/java/app/spinbridge/aa/AndroidAutoSource.kt
+index f01e50b..e3172fd 100644
+--- a/bridge-app/app/src/main/java/app/spinbridge/aa/AndroidAutoSource.kt
++++ b/bridge-app/app/src/main/java/app/spinbridge/aa/AndroidAutoSource.kt
+@@ -47,6 +47,15 @@ class AndroidAutoSource(
+     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+     private val touchEvents = AtomicInteger()
+ 
++    /**
++     * Taps on Android Auto's picture since the last new frame, and when the first of them came
++     * (elapsedRealtime, 0 for none). Taps that change nothing on the screen for several seconds
++     * mean the picture has stopped coming: see [checkFrozenPicture].
++     */
++    private val unansweredTaps = AtomicInteger()
++    @Volatile private var firstUnansweredTapAt = 0L
++    private var lastFreshPictureRequestAt = 0L
++
+     /** True while the logo card, not Android Auto's own picture, is on the car. */
+     @Volatile private var cardUp = false
+     @Volatile private var cardSetAt = 0L
+@@ -168,6 +177,10 @@ class AndroidAutoSource(
+                 MySpinServer.TOUCH_UP, MySpinServer.TOUCH_CANCELLED -> AaInput.ACTION_UP
+                 else -> continue
+             }
++            if (touch.action == MySpinServer.TOUCH_DOWN) {
++                if (firstUnansweredTapAt == 0L) firstUnansweredTapAt = SystemClock.elapsedRealtime()
++                unansweredTaps.incrementAndGet()
++            }
+             // The car reports screen pixels; Android Auto wants its own UI surface.
+             val x = (touch.x.toLong() * surface.width / car.width).toInt().coerceIn(0, surface.width - 1)
+             val y = (touch.y.toLong() * surface.height / car.height).toInt().coerceIn(0, surface.height - 1)
+@@ -269,6 +282,7 @@ class AndroidAutoSource(
+                     bridge.refresh()
+                 }
+                 hadCard = up
++                checkFrozenPicture(bridge, up)
+                 ticks++
+                 if (ticks % (PERFORMANCE_EVERY_S * TICKS_PER_SECOND) == 0) {
+                     val performance = bridge.takePerformance()
+@@ -295,6 +309,37 @@ class AndroidAutoSource(
+         }
+     }
+ 
++    /**
++     * The driver keeps tapping and nothing on the car's screen changes: Android Auto's picture
++     * has stopped coming (issue #2: "stuck and unresponsive" until a replug). Ask Android Auto
++     * for its whole screen again, which also restarts a video stream that has stalled, instead
++     * of leaving the driver to pull the cable. Background loop only.
++     */
++    private fun checkFrozenPicture(bridge: DecodedFrameBridge, cardShowing: Boolean) {
++        val first = firstUnansweredTapAt
++        if (first == 0L) return
++        if (cardShowing || bridge.lastDecodedAt >= first) {
++            // A new picture came after the taps (or the card is up, and taps go nowhere): all well.
++            forgetTaps()
++            return
++        }
++        val now = SystemClock.elapsedRealtime()
++        if (unansweredTaps.get() < FROZEN_AFTER_TAPS || now - first < FROZEN_AFTER_MS) return
++        forgetTaps()
++        if (now - lastFreshPictureRequestAt < FRESH_PICTURE_INTERVAL_MS) return
++        if (receiver?.requestFreshPicture() == true) {
++            lastFreshPictureRequestAt = now
++            BridgeLog.log(
++                "[AA] no new picture for ${(now - first) / 1000} s of taps; asking Android Auto to send its screen again"
++            )
++        }
++    }
++
++    private fun forgetTaps() {
++        firstUnansweredTapAt = 0L
++        unansweredTaps.set(0)
++    }
++
+     override fun stop() = synchronized(lifecycle) {
+         if (stopped) return
+         stopped = true
+@@ -360,6 +405,13 @@ class AndroidAutoSource(
+         private const val NOT_ANSWERING_AFTER_MS = 12_000L
+         private const val NO_PICTURE_AFTER_MS = 10_000L
+ 
++        /** Taps, and how long they have gone unanswered, before the picture counts as stuck. */
++        private const val FROZEN_AFTER_TAPS = 3
++        private const val FROZEN_AFTER_MS = 3_000L
++
++        /** At most one request for a fresh picture this often. */
++        private const val FRESH_PICTURE_INTERVAL_MS = 10_000L
++
+ 
+         // mySPIN hard-key codes and actions (ClientCustomData kind 5), from Bosch's IVI API header.
+         private const val KEY_ACTION_RELEASE = 2
+diff --git a/bridge-app/app/src/main/java/app/spinbridge/aa/DecodedFrameBridge.kt b/bridge-app/app/src/main/java/app/spinbridge/aa/DecodedFrameBridge.kt
+index 0fba194..d473b61 100644
+--- a/bridge-app/app/src/main/java/app/spinbridge/aa/DecodedFrameBridge.kt
++++ b/bridge-app/app/src/main/java/app/spinbridge/aa/DecodedFrameBridge.kt
+@@ -1,11 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ package app.spinbridge.aa
+ 
+-import android.graphics.Bitmap
+-import android.graphics.BitmapFactory
+-import android.graphics.Canvas
+ import android.graphics.ImageFormat
+-import android.graphics.Paint
+ import android.graphics.Rect
+ import android.graphics.YuvImage
+ import android.media.Image
+@@ -58,6 +54,10 @@ class DecodedFrameBridge(
+     @Volatile var framesDelivered = 0
+         private set
+ 
++    /** When the decoder last handed over a picture (elapsedRealtime), 0 before the first. */
++    @Volatile var lastDecodedAt = 0L
++        private set
++
+     private val thread = HandlerThread("frames-$label").apply { start() }
+     private val handler = Handler(thread.looper)
+     private val reader: ImageReader =
+@@ -69,9 +69,13 @@ class DecodedFrameBridge(
+     private var nv21 = ByteArray(0)
+     private val jpeg = ByteArrayOutputStream(128 * 1024)
+     private val encoder = FrameEncoder()
+-    private var base: Bitmap? = null        // the last picture, scaled to the car's screen
++    private val scaler = FrameScaler()
++    private var scaled = IntArray(0)
++
++    // The last picture, kept in [nv21] at this size, so that [refresh] can send it again.
+     private var haveBase = false
+-    private val scalePaint = Paint(Paint.FILTER_BITMAP_FLAG)
++    private var baseWidth = 0
++    private var baseHeight = 0
+     private var failuresLogged = 0
+     private var pending: Image? = null
+     private var lastConvertAt = 0L
+@@ -97,6 +101,7 @@ class DecodedFrameBridge(
+ 
+     private fun onImage(source: ImageReader) {
+         if (closed) return
++        lastDecodedAt = SystemClock.elapsedRealtime()
+         synchronized(performanceLock) { decodedCount++ }
+         val image = try {
+             source.acquireLatestImage()
+@@ -194,29 +199,38 @@ class DecodedFrameBridge(
+             Nv21.Plane(planes[2].buffer, planes[2].rowStride, planes[2].pixelStride),
+             crop.left, crop.top, width, height, nv21,
+         )
+-        val sameShape = width == car.width && height == car.height && marginWidth == 0 && marginHeight == 0
+-        val fast = sameShape && car.frameCompression == MySpinServer.COMPRESSION_JPEG
+-        jpeg.reset()
+-        // On the slow path this JPEG is only a stepping stone to RGB, so keep it nearly lossless:
+-        // its artefacts would otherwise be baked into every frame and bloat what zlib makes of it.
+-        YuvImage(nv21, ImageFormat.NV21, width, height, null)
+-            .compressToJpeg(Rect(0, 0, width, height), if (fast) JPEG_QUALITY else STEP_QUALITY, jpeg)
+-        val whole = jpeg.toByteArray()
+-        if (fast) return whole to MySpinServer.COMPRESSION_JPEG
+-
+-        // The slow path: cut the margins off, scale to the screen, and encode however the car asked.
+-        val decoded = BitmapFactory.decodeByteArray(whole, 0, whole.size) ?: return null
+-        val target = bitmapFor(car, base).also { base = it }
+-        val used = Rect(marginWidth / 2, marginHeight / 2, width - marginWidth / 2, height - marginHeight / 2)
+-        Canvas(target).drawBitmap(decoded, used, Rect(0, 0, car.width, car.height), scalePaint)
+-        decoded.recycle()
+         haveBase = true
+-        return encoder.encode(target, car)
++        baseWidth = width
++        baseHeight = height
++        return encodeBase(car)
+     }
+ 
+-    private fun bitmapFor(car: MySpinServer.Client, existing: Bitmap?): Bitmap =
+-        existing?.takeIf { it.width == car.width && it.height == car.height }
+-            ?: Bitmap.createBitmap(car.width, car.height, Bitmap.Config.ARGB_8888).also { existing?.recycle() }
++    /** The picture in [nv21] ([baseWidth] x [baseHeight]), as the car wants it. Frame thread only. */
++    private fun encodeBase(car: MySpinServer.Client): Pair<ByteArray, Int> {
++        val width = baseWidth
++        val height = baseHeight
++        val sameShape = width == car.width && height == car.height && marginWidth == 0 && marginHeight == 0
++        if (sameShape && car.frameCompression == MySpinServer.COMPRESSION_JPEG) {
++            // The fast case: the decoded picture is already what the car shows.
++            jpeg.reset()
++            YuvImage(nv21, ImageFormat.NV21, width, height, null)
++                .compressToJpeg(Rect(0, 0, width, height), JPEG_QUALITY, jpeg)
++            return jpeg.toByteArray() to MySpinServer.COMPRESSION_JPEG
++        }
++        // Every other car (the Discovery Sport's among them): cut the margins off and scale to the
++        // screen in one pass, then encode however the car asked. This used to go through a JPEG
++        // and back, which on a slow phone was most of the time a frame took.
++        val left = marginWidth / 2
++        val top = marginHeight / 2
++        val pixels = car.width * car.height
++        if (scaled.size != pixels) scaled = IntArray(pixels)
++        scaler.scale(
++            nv21, width, height,
++            left, top, width - 2 * left, height - 2 * top,
++            scaled, car.width, car.height,
++        )
++        return encoder.encode(scaled, car.width, car.height, car)
++    }
+ 
+     /**
+      * Sends the last picture again. Android Auto only sends video when its screen changes, so
+@@ -225,11 +239,9 @@ class DecodedFrameBridge(
+     fun refresh() {
+         handler.post {
+             if (closed || !haveBase) return@post
+-            val picture = base ?: return@post
+             val car = client
+-            if (picture.width != car.width || picture.height != car.height) return@post
+             try {
+-                val encoded = encoder.encode(picture, car)
++                val encoded = encodeBase(car)
+                 sink.offer(encoded.first, encoded.second)
+             } catch (failure: Exception) {
+                 logFailure("refreshing the picture failed", failure)
+@@ -276,8 +288,6 @@ class DecodedFrameBridge(
+             pending?.close()
+             pending = null
+             runCatching { reader.close() }
+-            base?.recycle()
+-            base = null
+             haveBase = false
+             thread.quitSafely()
+         }
+@@ -285,7 +295,6 @@ class DecodedFrameBridge(
+ 
+     private companion object {
+         const val JPEG_QUALITY = 70
+-        const val STEP_QUALITY = 95
+         const val MAX_IMAGES = 4
+ 
+         /** About twelve conversions a second at most; the Discovery Sport draws about eight. */
+diff --git a/bridge-app/app/src/main/java/app/spinbridge/aa/FrameScaler.kt b/bridge-app/app/src/main/java/app/spinbridge/aa/FrameScaler.kt
+new file mode 100644
+index 0000000..543a7bb
+--- /dev/null
++++ b/bridge-app/app/src/main/java/app/spinbridge/aa/FrameScaler.kt
+@@ -0,0 +1,129 @@
++// SPDX-License-Identifier: MIT
++package app.spinbridge.aa
++
++/**
++ * Scales part of a full-range NV21 picture straight to ARGB pixels at the car's screen size, in
++ * one pass.
++ *
++ * This replaces what was done before for every car that does not take the video as it comes:
++ * NV21 compressed to a JPEG at quality 95, that JPEG decoded again into a bitmap, and the bitmap
++ * drawn scaled onto another. Three full passes over the picture (two of them a JPEG codec) to do
++ * what this does in one, which on a budget phone was most of the time a frame took.
++ *
++ * Luma is filtered bilinearly, so text stays smooth when the picture shrinks; chroma, at half
++ * resolution already, is taken from the nearest sample. Colours use the JPEG (JFIF) full-range
++ * conversion, the same one the JPEG round trip applied, so the car's picture looks as it did.
++ *
++ * No Android types, so it is tested on the JVM. Not thread-safe: one scaler per thread.
++ */
++class FrameScaler {
++    // Per-target-column and per-target-row sampling positions, rebuilt only when the geometry changes.
++    private var geometry = IntArray(0)
++    private var xLeft = IntArray(0)
++    private var xRight = IntArray(0)
++    private var xWeight = IntArray(0)
++    private var xChroma = IntArray(0)
++    private var yTop = IntArray(0)
++    private var yBottom = IntArray(0)
++    private var yWeight = IntArray(0)
++    private var yChroma = IntArray(0)
++
++    /**
++     * Fills [out] (at least [dstWidth] x [dstHeight]) with the region ([srcLeft], [srcTop],
++     * [srcWidth], [srcHeight]) of the [width] x [height] NV21 picture in [nv21], scaled to fit.
++     * [width] and [height] must be even, as NV21 is.
++     */
++    fun scale(
++        nv21: ByteArray, width: Int, height: Int,
++        srcLeft: Int, srcTop: Int, srcWidth: Int, srcHeight: Int,
++        out: IntArray, dstWidth: Int, dstHeight: Int,
++    ) {
++        require(srcWidth > 0 && srcHeight > 0 && dstWidth > 0 && dstHeight > 0) { "empty picture" }
++        require(srcLeft >= 0 && srcTop >= 0 && srcLeft + srcWidth <= width && srcTop + srcHeight <= height) {
++            "region ${srcLeft},${srcTop} ${srcWidth}x$srcHeight is outside the ${width}x$height picture"
++        }
++        require(nv21.size >= Nv21.size(width, height)) { "NV21 buffer too small" }
++        require(out.size >= dstWidth * dstHeight) { "output buffer too small" }
++        prepare(width, height, srcLeft, srcTop, srcWidth, srcHeight, dstWidth, dstHeight)
++
++        val chromaBase = width * height
++        var at = 0
++        for (dy in 0 until dstHeight) {
++            val top = yTop[dy]
++            val bottom = yBottom[dy]
++            val fy = yWeight[dy]
++            val chromaRow = chromaBase + yChroma[dy]
++            for (dx in 0 until dstWidth) {
++                val left = xLeft[dx]
++                val right = xRight[dx]
++                val fx = xWeight[dx]
++                val upper = (nv21[top + left].toInt() and 0xFF) * (256 - fx) + (nv21[top + right].toInt() and 0xFF) * fx
++                val lower = (nv21[bottom + left].toInt() and 0xFF) * (256 - fx) + (nv21[bottom + right].toInt() and 0xFF) * fx
++                val luma = (upper * (256 - fy) + lower * fy + 32768) shr 16
++                val c = chromaRow + xChroma[dx]
++                val v = nv21[c].toInt() and 0xFF
++                val u = nv21[c + 1].toInt() and 0xFF
++                val r = CLAMP[CLAMP_OFFSET + luma + RED_V[v]].toInt() and 0xFF
++                val g = CLAMP[CLAMP_OFFSET + luma - GREEN_U[u] - GREEN_V[v]].toInt() and 0xFF
++                val b = CLAMP[CLAMP_OFFSET + luma + BLUE_U[u]].toInt() and 0xFF
++                out[at++] = OPAQUE or (r shl 16) or (g shl 8) or b
++            }
++        }
++    }
++
++    private fun prepare(
++        width: Int, height: Int,
++        srcLeft: Int, srcTop: Int, srcWidth: Int, srcHeight: Int,
++        dstWidth: Int, dstHeight: Int,
++    ) {
++        val wanted = intArrayOf(width, height, srcLeft, srcTop, srcWidth, srcHeight, dstWidth, dstHeight)
++        if (wanted.contentEquals(geometry)) return
++        geometry = wanted
++
++        xLeft = IntArray(dstWidth); xRight = IntArray(dstWidth); xWeight = IntArray(dstWidth); xChroma = IntArray(dstWidth)
++        for (dx in 0 until dstWidth) {
++            val (near, far, weight) = sample(dx, srcWidth, dstWidth)
++            xLeft[dx] = srcLeft + near
++            xRight[dx] = srcLeft + far
++            xWeight[dx] = weight
++            // NV21 chroma: one V,U byte pair per two columns.
++            xChroma[dx] = ((srcLeft + near) / 2) * 2
++        }
++        yTop = IntArray(dstHeight); yBottom = IntArray(dstHeight); yWeight = IntArray(dstHeight); yChroma = IntArray(dstHeight)
++        for (dy in 0 until dstHeight) {
++            val (near, far, weight) = sample(dy, srcHeight, dstHeight)
++            yTop[dy] = (srcTop + near) * width
++            yBottom[dy] = (srcTop + far) * width
++            yWeight[dy] = weight
++            // NV21 chroma: one row of width bytes per two picture rows.
++            yChroma[dy] = ((srcTop + near) / 2) * width
++        }
++    }
++
++    private companion object {
++        const val OPAQUE = 0xFF shl 24
++
++        /**
++         * Where target position [d] of [dst] samples a source of [src]: pixel centres lined up,
++         * as a pair of neighbouring source pixels and the 8-bit weight of the second.
++         */
++        fun sample(d: Int, src: Int, dst: Int): Triple<Int, Int, Int> {
++            // Centre of target pixel d, in source pixels, times 256.
++            val centre = ((2L * d + 1) * src * 256 / (2L * dst) - 128).coerceAtLeast(0L)
++            val near = (centre shr 8).toInt().coerceAtMost(src - 1)
++            val far = (near + 1).coerceAtMost(src - 1)
++            val weight = if (far == near) 0 else (centre and 0xFF).toInt()
++            return Triple(near, far, weight)
++        }
++
++        // JFIF full-range YCbCr to RGB, as integer offsets per chroma value.
++        val RED_V = IntArray(256) { Math.round(1.402 * (it - 128)).toInt() }
++        val GREEN_U = IntArray(256) { Math.round(0.344136 * (it - 128)).toInt() }
++        val GREEN_V = IntArray(256) { Math.round(0.714136 * (it - 128)).toInt() }
++        val BLUE_U = IntArray(256) { Math.round(1.772 * (it - 128)).toInt() }
++
++        // Clamps -512..767 to 0..255 without a branch per component.
++        const val CLAMP_OFFSET = 512
++        val CLAMP = ByteArray(1280) { (it - CLAMP_OFFSET).coerceIn(0, 255).toByte() }
++    }
++}
+diff --git a/bridge-app/app/src/main/java/app/spinbridge/aa/Nv21.kt b/bridge-app/app/src/main/java/app/spinbridge/aa/Nv21.kt
+index ccd5272..2445d21 100644
+--- a/bridge-app/app/src/main/java/app/spinbridge/aa/Nv21.kt
++++ b/bridge-app/app/src/main/java/app/spinbridge/aa/Nv21.kt
+@@ -59,7 +59,7 @@ object Nv21 {
+             } else {
+                 for (i in 0 until width) {
+                     val value = yBuffer.get(start + i * y.pixelStride).toInt() and 0xFF
+-                    out[at + i] = luma?.get(value) ?: value.toByte()
++                    out[at + i] = if (luma == null) value.toByte() else luma[value]
+                 }
+             }
+             at += width
+@@ -73,11 +73,18 @@ object Nv21 {
+         for (line in 0 until chromaHeight) {
+             val uStart = (top / 2 + line) * u.rowStride + (left / 2) * u.pixelStride
+             val vStart = (top / 2 + line) * v.rowStride + (left / 2) * v.pixelStride
+-            for (i in 0 until chromaWidth) {
+-                val vValue = vBuffer.get(vStart + i * v.pixelStride).toInt() and 0xFF
+-                val uValue = uBuffer.get(uStart + i * u.pixelStride).toInt() and 0xFF
+-                out[at++] = chroma?.get(vValue) ?: vValue.toByte()
+-                out[at++] = chroma?.get(uValue) ?: uValue.toByte()
++            // Disco Auto 0.6.3: two plain loops instead of a nullable table lookup (which boxed
++            // every sample) inside one; this runs for every pixel pair of every frame.
++            if (chroma == null) {
++                for (i in 0 until chromaWidth) {
++                    out[at++] = vBuffer.get(vStart + i * v.pixelStride)
++                    out[at++] = uBuffer.get(uStart + i * u.pixelStride)
++                }
++            } else {
++                for (i in 0 until chromaWidth) {
++                    out[at++] = chroma[vBuffer.get(vStart + i * v.pixelStride).toInt() and 0xFF]
++                    out[at++] = chroma[uBuffer.get(uStart + i * u.pixelStride).toInt() and 0xFF]
++                }
+             }
+         }
+     }
+diff --git a/bridge-app/app/src/main/java/app/spinbridge/ui/MainActivity.kt b/bridge-app/app/src/main/java/app/spinbridge/ui/MainActivity.kt
+index 793b9cd..6ba84a9 100644
+--- a/bridge-app/app/src/main/java/app/spinbridge/ui/MainActivity.kt
++++ b/bridge-app/app/src/main/java/app/spinbridge/ui/MainActivity.kt
+@@ -87,15 +87,55 @@ class MainActivity : Activity() {
+         }
+     }
+ 
++    /**
++     * Disco Auto 0.6.2: what Android's USB stack says each time it changes, for the log. When the
++     * car says "Device not supported" and Disco Auto never hears of it, this is what shows whether
++     * the phone ever switched into accessory mode for the car, and in which USB mode it sat.
++     */
++    private var lastUsbState: String? = null
++    private val usbStateReceiver = object : BroadcastReceiver() {
++        override fun onReceive(context: Context, intent: Intent) {
++            if (intent.action != ACTION_USB_STATE) return
++            val extras = intent.extras ?: return
++            val flags = extras.keySet().sorted()
++                .filter { extras.get(it) is Boolean }
++                .joinToString(" ") { key -> "$key=${extras.getBoolean(key)}" }
++            if (flags != lastUsbState) {
++                lastUsbState = flags
++                BridgeLog.log("USB state: $flags")
++                logAccessories()
++            }
++        }
++    }
++
++    private var lastAccessories: String? = null
++
++    /** Logs what the car offers over USB, when that changes. Any thread. */
++    private fun logAccessories() {
++        val offered = runCatching {
++            getSystemService(UsbManager::class.java).accessoryList?.joinToString("; ") { BridgeService.describe(it) }
++                ?: "none"
++        }.getOrElse { "unreadable (${it.javaClass.simpleName})" }
++        synchronized(this) {
++            if (offered == lastAccessories) return
++            lastAccessories = offered
++        }
++        BridgeLog.log("USB accessories offered: $offered")
++    }
++
+     override fun onCreate(savedInstanceState: Bundle?) {
+         super.onCreate(savedInstanceState)
+         BridgeLog.attach(applicationContext)
+         setContentView(buildContent())
+         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+             registerReceiver(permissionReceiver, IntentFilter(ACTION_USB_PERMISSION), Context.RECEIVER_NOT_EXPORTED)
++            // A protected broadcast: only the system can send it.
++            registerReceiver(usbStateReceiver, IntentFilter(ACTION_USB_STATE), Context.RECEIVER_EXPORTED)
+         } else {
+             @Suppress("UnspecifiedRegisterReceiverFlag")
+             registerReceiver(permissionReceiver, IntentFilter(ACTION_USB_PERMISSION))
++            @Suppress("UnspecifiedRegisterReceiverFlag")
++            registerReceiver(usbStateReceiver, IntentFilter(ACTION_USB_STATE))
+         }
+         requestMissingPermissions()
+         handleExtras(intent)
+@@ -114,6 +154,7 @@ class MainActivity : Activity() {
+         // Off the main thread: it is a (local, harmless) socket call.
+         looker = Executors.newSingleThreadScheduledExecutor().apply {
+             scheduleWithFixedDelay({
++                logAccessories()
+                 val seen = HeadUnitServer.look()
+                 if (seen != server) {
+                     server = seen
+@@ -133,6 +174,7 @@ class MainActivity : Activity() {
+ 
+     override fun onDestroy() {
+         runCatching { unregisterReceiver(permissionReceiver) }
++        runCatching { unregisterReceiver(usbStateReceiver) }
+         super.onDestroy()
+     }
+ 
+@@ -419,6 +461,7 @@ class MainActivity : Activity() {
+         const val EXTRA_DIAGNOSTICS = "diagnostics"
+         const val EXTRA_DEMO = "demo"
+         private const val ACTION_USB_PERMISSION = "app.spinbridge.action.USB_PERMISSION_MAIN"
++        private const val ACTION_USB_STATE = "android.hardware.usb.action.USB_STATE"
+ 
+         private const val SERVER_STEPS =
+             "Tap the button below. In Android Auto's settings, tap the three dots at the top right and choose " +
+diff --git a/bridge-app/app/src/main/java/io/motohub/android/aa/AaReceiver.kt b/bridge-app/app/src/main/java/io/motohub/android/aa/AaReceiver.kt
+index 4caf640..23dec41 100644
+--- a/bridge-app/app/src/main/java/io/motohub/android/aa/AaReceiver.kt
++++ b/bridge-app/app/src/main/java/io/motohub/android/aa/AaReceiver.kt
+@@ -574,6 +574,17 @@ class AaReceiver(
+         activeTransport.sendNightMode(isNight)
+         return true
+     }
++
++    /**
++     * Disco Auto: asks Android Auto to send its whole screen again. False when there is no
++     * session to ask.
++     */
++    fun requestFreshPicture(): Boolean {
++        val activeTransport = transport ?: return false
++        if (!sessionLive) return false
++        activeTransport.requestFreshPicture()
++        return true
++    }
+ }
+ 
+ /** ENONET / unreachable from a socket that never leaves the phone: the pin, not the port. */
+diff --git a/bridge-app/app/src/main/java/io/motohub/android/aa/AapMessageHandlerType.kt b/bridge-app/app/src/main/java/io/motohub/android/aa/AapMessageHandlerType.kt
+index 2a59a57..fd4ea6f 100644
+--- a/bridge-app/app/src/main/java/io/motohub/android/aa/AapMessageHandlerType.kt
++++ b/bridge-app/app/src/main/java/io/motohub/android/aa/AapMessageHandlerType.kt
+@@ -17,8 +17,23 @@ internal class AapMessageHandlerType(
+ 
+         // 1. Video stream first (highest priority for smooth display).
+         if (message.channel == Channel.ID_VID) {
+-            if (aapVideo.process(message)) {
+-                if (msgType == 0 || msgType == 1) transport.sendMediaAck(message.channel)
++            val flags = message.flags.toInt()
++            // Disco Auto: continuation fragments (8 middle, 10 last) carry raw H.264 where a
++            // header would be, so their "type" is two arbitrary picture bytes. They belong to the
++            // frame whose first fragment was already acknowledged: never ack them again, and never
++            // hand them to the control handlers below.
++            if (flags == FLAG_MIDDLE || flags == FLAG_LAST) {
++                aapVideo.process(message)
++                return
++            }
++            if ((flags == FLAG_FIRST || flags == FLAG_SINGLE) && (msgType == 0 || msgType == 1)) {
++                // Disco Auto: acknowledge every frame, also one that had to be dropped. Android
++                // Auto stops sending video once maxUnacked (12) frames go unanswered, and before
++                // this a dropped frame was never answered: after a dozen of them over a drive the
++                // car's picture froze for good while touches still went through, and only a replug
++                // brought it back (issue #2). A dropped frame asks for a keyframe in AapVideo.
++                aapVideo.process(message)
++                transport.sendMediaAck(message.channel)
+                 return
+             }
+         }
+@@ -46,4 +61,12 @@ internal class AapMessageHandlerType(
+             AaLog.e("Unknown msg_type: %d, flags: %d, channel: %d", msgType, message.flags, message.channel)
+         }
+     }
++
++    private companion object {
++        // AAP fragment flags as they arrive on the video channel (see AapVideo).
++        const val FLAG_MIDDLE = 8
++        const val FLAG_FIRST = 9
++        const val FLAG_LAST = 10
++        const val FLAG_SINGLE = 11
++    }
+ }
+diff --git a/bridge-app/app/src/main/java/io/motohub/android/aa/AapTransport.kt b/bridge-app/app/src/main/java/io/motohub/android/aa/AapTransport.kt
+index 7b3f971..031323a 100644
+--- a/bridge-app/app/src/main/java/io/motohub/android/aa/AapTransport.kt
++++ b/bridge-app/app/src/main/java/io/motohub/android/aa/AapTransport.kt
+@@ -64,6 +64,9 @@ class AapTransport(
+     val isAlive: Boolean
+         get() = pollThread?.isAlive ?: false
+ 
++    /** Disco Auto: asks Android Auto to send its whole screen again (a keyframe), as recovery does. */
++    internal fun requestFreshPicture() = triggerFocusCycleRecovery()
++
+     private fun triggerFocusCycleRecovery() {
+         AaLog.w("AapTransport: Requesting recovery keyframe via focus cycle.")
+         send(VideoFocusEvent(gain = false, unsolicited = false))
+diff --git a/bridge-app/app/src/main/java/io/motohub/android/aa/AapVideo.kt b/bridge-app/app/src/main/java/io/motohub/android/aa/AapVideo.kt
+index eb53b1c..00e596b 100644
+--- a/bridge-app/app/src/main/java/io/motohub/android/aa/AapVideo.kt
++++ b/bridge-app/app/src/main/java/io/motohub/android/aa/AapVideo.kt
+@@ -58,6 +58,9 @@ internal class AapVideo(
+                     return true
+                 }
+                 AaLog.w("AapVideo: Dropped Flag 11 packet. len=$len")
++                // Disco Auto: the frames after this one build on it; without a keyframe the
++                // picture stays broken until Android Auto happens to send one.
++                markCorruptAndRequestRecovery()
+             }
+             9 -> { // First fragment
+                 isFrameCorrupt = false
+diff --git a/bridge-app/app/src/main/java/io/motohub/android/aa/VideoDecoder.kt b/bridge-app/app/src/main/java/io/motohub/android/aa/VideoDecoder.kt
+index d0d40db..683dd18 100644
+--- a/bridge-app/app/src/main/java/io/motohub/android/aa/VideoDecoder.kt
++++ b/bridge-app/app/src/main/java/io/motohub/android/aa/VideoDecoder.kt
+@@ -347,7 +347,12 @@ class VideoDecoder {
+                 attempts++
+             }
+             if (inputIndex < 0) {
+-                AaLog.e("Input buffer feed failed (full)")
++                // Disco Auto: the rest of this frame is lost, and every frame after it builds on
++                // it, so carrying on leaves a broken or frozen picture until Android Auto happens
++                // to send a keyframe (on a still screen: never). A decoder that has taken no input
++                // for 300 ms is not draining; restart it, which also asks for a keyframe.
++                AaLog.e("Input buffer feed failed (full); restarting the decoder")
++                scheduleRestart("input_full")
+                 return false
+             }
+ 
+diff --git a/bridge-app/app/src/test/java/app/spinbridge/aa/FrameScalerTest.kt b/bridge-app/app/src/test/java/app/spinbridge/aa/FrameScalerTest.kt
+new file mode 100644
+index 0000000..7ffd36b
+--- /dev/null
++++ b/bridge-app/app/src/test/java/app/spinbridge/aa/FrameScalerTest.kt
+@@ -0,0 +1,98 @@
++// SPDX-License-Identifier: MIT
++package app.spinbridge.aa
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class FrameScalerTest {
++
++    /** A [width] x [height] NV21 picture whose every pixel is ([y], [u], [v]). */
++    private fun solid(width: Int, height: Int, y: Int, u: Int, v: Int): ByteArray {
++        val out = ByteArray(Nv21.size(width, height))
++        for (i in 0 until width * height) out[i] = y.toByte()
++        var at = width * height
++        while (at < out.size) {
++            out[at++] = v.toByte()
++            out[at++] = u.toByte()
++        }
++        return out
++    }
++
++    private fun rgb(pixel: Int) = Triple((pixel shr 16) and 0xFF, (pixel shr 8) and 0xFF, pixel and 0xFF)
++
++    private fun assertNear(expected: Int, actual: Int, what: String) =
++        assertTrue("$what: expected about $expected, got $actual", kotlin.math.abs(expected - actual) <= 2)
++
++    @Test
++    fun greyStaysGreyAndOpaque() {
++        val out = IntArray(4 * 4)
++        FrameScaler().scale(solid(8, 8, 128, 128, 128), 8, 8, 0, 0, 8, 8, out, 4, 4)
++        for (pixel in out) assertEquals(0xFF808080.toInt(), pixel)
++    }
++
++    @Test
++    fun coloursUseTheJpegConversion() {
++        // Full-range JFIF: pure red is Y 76, Cb 85, Cr 255; pure blue is Y 29, Cb 255, Cr 107.
++        val out = IntArray(4)
++        FrameScaler().scale(solid(2, 2, 76, 85, 255), 2, 2, 0, 0, 2, 2, out, 2, 2)
++        val (r, g, b) = rgb(out[0])
++        assertNear(254, r, "red"); assertNear(0, g, "green"); assertNear(0, b, "blue")
++
++        FrameScaler().scale(solid(2, 2, 29, 255, 107), 2, 2, 0, 0, 2, 2, out, 2, 2)
++        val (r2, g2, b2) = rgb(out[0])
++        assertNear(0, r2, "red"); assertNear(0, g2, "green"); assertNear(254, b2, "blue")
++    }
++
++    @Test
++    fun marginsAreCutOff() {
++        // Black margins of 4 columns either side of a white middle; only the middle is wanted.
++        val width = 16
++        val height = 4
++        val nv21 = solid(width, height, 255, 128, 128)
++        for (row in 0 until height) for (col in 0 until 4) {
++            nv21[row * width + col] = 0
++            nv21[row * width + width - 1 - col] = 0
++        }
++        val out = IntArray(5 * 3)
++        FrameScaler().scale(nv21, width, height, 4, 0, 8, 4, out, 5, 3)
++        for (pixel in out) assertEquals(0xFFFFFFFF.toInt(), pixel)
++    }
++
++    @Test
++    fun downscalingBlendsInsteadOfDroppingPixels() {
++        // Alternating black and white columns, halved: every output pixel is a mid grey.
++        val width = 16
++        val height = 2
++        val nv21 = solid(width, height, 0, 128, 128)
++        for (row in 0 until height) for (col in 0 until width step 2) nv21[row * width + col] = 255.toByte()
++        val out = IntArray(8)
++        FrameScaler().scale(nv21, width, height, 0, 0, width, height, out, 8, 1)
++        for (pixel in out) assertNear(128, rgb(pixel).first, "grey")
++    }
++
++    @Test
++    fun oneScalerFollowsAChangeOfSize() {
++        val scaler = FrameScaler()
++        val big = IntArray(10 * 10)
++        scaler.scale(solid(20, 20, 255, 128, 128), 20, 20, 0, 0, 20, 20, big, 10, 10)
++        val small = IntArray(3 * 2)
++        scaler.scale(solid(8, 6, 0, 128, 128), 8, 6, 0, 0, 8, 6, small, 3, 2)
++        for (pixel in small) assertEquals(0xFF000000.toInt(), pixel)
++    }
++
++    @Test
++    fun aCarSizedFrameIsQuick() {
++        // Android Auto's 800x480 with the margins a 671x424 screen leaves, scaled to that screen.
++        val nv21 = ByteArray(Nv21.size(800, 480)) { (it * 31).toByte() }
++        val out = IntArray(671 * 424)
++        val scaler = FrameScaler()
++        repeat(20) { scaler.scale(nv21, 800, 480, 1, 0, 798, 480, out, 671, 424) } // warm up
++        val runs = 50
++        val started = System.nanoTime()
++        repeat(runs) { scaler.scale(nv21, 800, 480, 1, 0, 798, 480, out, 671, 424) }
++        val millis = (System.nanoTime() - started) / 1e6 / runs
++        println("FrameScaler 800x480 -> 671x424: %.2f ms a frame on this machine".format(millis))
++        assertTrue("took $millis ms", millis < 50)
++    }
++}
